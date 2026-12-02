@@ -1,0 +1,260 @@
+import requests
+import argparse
+import time
+import json
+import math
+import numpy as np
+import matplotlib.pyplot as plt
+
+# Global PID and timing variables
+previous_error = 0.0
+integral = 0.0
+i = 0
+target_angle = 0
+dt = 0.1
+
+# Lists to store data for plotting graphs
+time_steps = []
+rover_current_angle_values = []
+control_values = []
+target_angle_values = []    
+scaled_values = []
+    
+# Sends a JSON command to the rover over Wi-Fi and returns the response
+def send_json(payload):
+    try:
+        url = f"http://192.168.4.1/js?json={json.dumps(payload)}"
+        response = requests.get(url, timeout = 0.2)
+        return response.json()
+    except Exception:
+        return None
+    
+# Requests and returns the rover's current yaw angle from the IMU
+def get_yaw():
+    yaw_value = send_json({"T":126})
+    if yaw_value and isinstance(yaw_value, dict): # Checks if data was received AND confirms it is a valid dictionary
+        angle = yaw_value.get("y", yaw_value.get("yaw", 0.0))
+        return angle
+
+    print(f"\nCouldn't find angle of Rovers current position")
+    return None
+
+# Prompts the user to enter a valid target heading angle
+def inputAngle(rover_current_angle):
+    
+    print(f"Your current angle is {rover_current_angle}")
+    print(" ")
+    # Ask user for angle until a valid number is entered
+    while True:
+        try:
+            target_angle = float(input(f"\nWhat Angle would you like the Rover to turn to? (0 to 180)(+ for left, - for right): "))
+            break
+        except ValueError:
+            print(f"\nPlease enter valid value")
+    
+    print(f"\nTurning to {target_angle} degrees")
+    # Parse optional IP address argument
+    parser = argparse.ArgumentParser(description='Http JSON Communication')
+    parser.add_argument('ip', type=str, nargs='?', default='192.168.4.1', help='IP address')
+
+    args = parser.parse_args()
+
+    ip_addr = args.ip
+    return target_angle
+
+# Phase 1: Rotates the rover in place until it reaches the target angle
+def sourceAngleTurn(target_angle,rover_current_angle,dt, time_steps,rover_current_angle_values,control_values,scaled_values,target_angle_values, i):
+    
+    global previous_error
+    global integral
+
+    # Determine initial turn direction based on starting angle sign
+    if rover_current_angle < 0:
+        turn = True
+    else:
+        turn = False
+    
+    print(f"[For Debug] - Turning to {target_angle}")
+    time.sleep(2.0)
+    while True:
+        # Read current angle and compute PID output
+        #diff = (target_angle - rover_current_angle + 180) % 360-180
+        rover_current_angle = round(get_yaw())
+        control, error, integral = PIDOutput(target_angle,rover_current_angle,previous_error,integral, dt, time_steps,rover_current_angle_values,control_values,scaled_values,target_angle_values)
+        #if abs(error) <= tolerance:
+                    #break
+        #print(f"Diff: {diff}")
+        if turn == True:    
+            if error >= 1: # Turn one direction if error is positive
+            
+                    send_json({"T": 1, "L": control, "R": -control})
+                
+                    print(f"[For Debug] - Yaw: {rover_current_angle} - Power: {control}" )
+                
+            elif error <= -1: # Turn the opposite direction if error is negative
+            
+                    send_json({"T": 1, "L": -control, "R": control})
+                
+                    print(f"[For Debug] - Yaw: {rover_current_angle} - Power: {control}")
+            else:
+                print("Already at Angle!")
+                
+        if turn == False:
+            if error <= -1: # Turn one direction if error is negative
+                    send_json({"T": 1, "L": control, "R": -control})
+                    print(f"[For Debug] - Yaw: {rover_current_angle} - Power: {control}" )
+                
+            elif error >= 1: # Turn the opposite direction if error is positive
+                    send_json({"T": 1, "L": -control, "R": control})
+                    print(f"[For Debug] - Yaw: {rover_current_angle} - Power: {control}")
+            else:
+                print("Already at Angle!")
+        # Stop turning once target angle is reached
+        if target_angle ==rover_current_angle:
+                    break
+
+# Phase 2: Drives the rover forward for 5 seconds while correcting heading drift
+def forwardMovement():
+
+    global previous_error
+    global integral
+
+    # Initialize timer variables for the 5-second forward run
+    start_millis = int(time.time() * 1000)
+    elapsed_millis = 0
+    duration_millis = 5000
+    current_millis = 0
+    
+    # Reset PID error tracking before starting forward motion
+    previous_error = 0.0
+    integral = 0.0
+    
+    # Stop motors briefly and read starting yaw
+    rover_current_angle = round(get_yaw())
+    send_json({"T": 1, "L": 0, "R": 0})
+    print(f"\nRover Now At {rover_current_angle}")
+    print("Going Forward Now!")
+
+    while elapsed_millis < duration_millis:
+        # Update elapsed time
+        current_millis = int(time.time() * 1000)
+        elapsed_millis = current_millis - start_millis
+            
+        # Calculate PID correction based on current heading
+        control, error, integral = PIDOutput(target_angle,rover_current_angle,previous_error,integral, dt, time_steps,rover_current_angle_values,control_values,scaled_values,target_angle_values)
+        tolerance_plus = target_angle + 1
+        tolerance_minus = target_angle - 1
+
+        print(f"Elapsed Time: {elapsed_millis}- Power: {control}")
+        
+        # Adjust left or right wheel speeds to steer back toward target angle
+        if error <0:
+            left_speed = 0.25 + control
+            right_speed = 0.25
+            
+        elif error > 0:
+            left_speed = 0.25
+            right_speed = 0.25 + control
+                
+        else:
+            left_speed = 0.25
+            right_speed = 0.25
+                
+        # Send updated wheel speeds and read new yaw
+        send_json({"T": 1, "L": left_speed, "R": right_speed})
+        rover_current_angle = round(get_yaw())
+        print(f"[For Debug] - Yaw: {rover_current_angle} - Power: {control}")
+
+        # Re-align if off target when timer ends
+        if rover_current_angle != target_angle and elapsed_millis >= duration_millis:
+            sourceAngleTurn(target_angle,rover_current_angle,dt, time_steps,rover_current_angle_values,control_values,scaled_values,target_angle_values, i)
+
+    # Stop the rover after completing forward motion
+    send_json({"T": 1, "L": 0, "R": 0})
+    print("Great Success!")
+    print(f"Final Angle: {rover_current_angle}")
+       
+
+# Computes the PID control value and logs data for graphing
+def PIDOutput(setpoint,cv,previous_error,integral, dt, time_steps,rover_current_angle_values,control_values,scaled_values,target_angle_values):
+
+    global i
+
+    kp = 1.5    # Proportional gain
+    ki = 0.5    # Integral gain
+    kd = 0.0    # Derivative gain
+    
+    # Calculate shortest-path angular error (-180 to +180 degrees)
+    error = ((setpoint - cv + 180) % 360-180)
+    print(f"Error: {error}")
+    integral += error * dt
+    derviative = (error - previous_error) / dt
+    control = kp* error +ki * integral + kd * derviative
+
+    previous_error = error                             # Updates the previous error
+    scaled = math.tanh(control/250)                    # Scales PID output between -1 and 1
+
+    # Save values for post-run graphs
+    time_steps.append(i*dt)
+    rover_current_angle_values.append(cv)
+    control_values.append(control)
+    target_angle_values.append(setpoint)
+    scaled_values.append(scaled)
+
+    i += 1
+    
+    return scaled, error, integral
+
+# Main program execution
+def main():
+    global previous_error
+    global integral 
+    global target_angle
+    
+    prev_time = None
+    current_time =time.time()
+
+    # Calculate loop time step (dt)
+    if prev_time is None:
+        dt = 0.05
+    else:
+        dt = current_time - prev_time
+        if dt <= 0.0:
+            dt = 0.001
+        prev_time = current_time
+        
+    # Get initial rover angle and ask user for target angle
+    rover_current_angle = round(get_yaw())
+    target_angle = inputAngle(rover_current_angle)
+
+    # Execute Phase 1 (turn) and Phase 2 (forward movement)
+    sourceAngleTurn(target_angle,rover_current_angle,dt, time_steps,rover_current_angle_values,control_values,scaled_values,target_angle_values, i)
+    forwardMovement()
+    
+    # Plot current vs. target angle over time
+    plt.figure("Graph 1 - Rover Current/Target Angle", figsize=(6,4))
+    plt.plot(time_steps, rover_current_angle_values, label='Current Angle')
+    plt.plot(time_steps, target_angle_values, label='Target Angle')
+    plt.title("Rover Angle")
+    plt.xlabel("Time (s)")
+    plt.ylabel("Degrees (o)")
+    plt.grid(True)
+
+    # Plot raw PID output over time
+    plt.figure("Graph 2 - PID Output", figsize=(6,4))
+    plt.plot(time_steps, control_values)
+    plt.title("PID Output")
+    plt.xlabel("Time (s)")
+    plt.grid(True)
+
+    # Plot scaled PID output over time
+    plt.figure("Graph 3 - PID Scaled Output", figsize=(6,4))
+    plt.plot(time_steps, scaled_values)
+    plt.title("PID Scaled Output")
+    plt.xlabel("Time (s)")
+    plt.grid(True)
+    
+    plt.show()
+
+if __name__ == "__main__":
+    main()
